@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 # ---- 版本与更新检查 ----
-APP_VERSION = "1.0.27"        # 每次发新版前手动递增
+APP_VERSION = "1.0.29"        # 每次发新版前手动递增
 GITHUB_REPO = "xyUUoo/yuketang-auto"
 GITHUB_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
@@ -167,6 +167,7 @@ COURSE_STATUS = {
     "running": ("刷课中", T_WARNING_HI, (210, 153, 34, 34)),
     "checking": ("检查中", T_ACCENT_TEXT, (91, 110, 225, 34)),
     "done": ("已刷完 ✓", T_SUCCESS, (46, 160, 67, 34)),
+    "stale": ("待复查", T_WARNING_HI, (210, 153, 34, 34)),
     "none": ("无任务", T_TEXT_4, (138, 145, 168, 26)),
 }
 
@@ -1108,12 +1109,24 @@ class Console(QMainWindow):
         if scope_remain is None:
             scope_remain = remain                       # 旧记录没有该字段：退回按剩余算
         scope_remain = int(scope_remain or 0)
+        # 兜底护栏：有的旧记录里「范围内剩余 0」但类型分布还列着范围内未完成条目（当初列表没加载出来被当成刷完），
+        # 这时按分布里的条数记剩余，状态改「待复查」，不再显示「已刷完」
+        td_guard = pick("type_dist", "type_dist_all") or {}
+        left_in_scope = sum(int(v or 0) for k, v in td_guard.items()
+                            if k in self._scope_type_names(info.get("scope"), info.get("scored")))
+        stale = False
+        if scope_remain <= 0 and left_in_scope > 0:
+            scope_remain = left_in_scope
+            stale = True
         # done 必须跟着口径走：只计分那套刷完了，不代表含不计分那套也刷完
-        done = (target > 0 and scope_remain == 0) or (not use_all and bool(info.get("done")))
+        done = ((target > 0 and scope_remain == 0)
+                or (not use_all and bool(info.get("done")) and not stale))
 
         # 状态（唯一来源：COURSE_STATUS）
         if total == 0 or target == 0:
             skey = "none"
+        elif stale:
+            skey = "stale"
         elif done:
             skey = "done"
         elif is_running and name in running_names:
@@ -1357,6 +1370,22 @@ class Console(QMainWindow):
             return
         self.running_mode = "刷课"
         self._set_status("running")
+
+    def _scope_type_names(self, only=None, scored=None):
+        """当前范围下算「可刷」的条目类型（与 auto.py 的 in_scope 对齐）。
+        传入 only/scored 时按记录自身的口径算，保证护栏和显示的数字同源"""
+        only = only if only in ("all", "video", "ppt", "tuwen") else self._only_key()
+        scored = scored if scored in ("only", "all") else self._scored_key()
+        if only == "tuwen":
+            return {"图文"}
+        if only == "video":
+            return {"视频"}
+        if only == "ppt":
+            return {"课件"}
+        if scored == "all":
+            return {"视频", "课件", "图文"}
+        # 只计分口径下分不出计分/不计分图文，不纳入校验，避免误判
+        return {"视频", "课件"}
 
     def _only_key(self):
         """当前选择的刷课范围：all / video / ppt / tuwen"""

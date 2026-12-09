@@ -128,6 +128,22 @@ def save_progress_merge(updates):
                 pass
 
 
+def scope_type_names(scope, scored):
+    """当前范围内可刷的条目类型集合（与 study_course.in_scope 对齐）。
+
+    图文：含不计分时全部图文都在范围内；只计分时理论上只有计分图文在范围内，
+    但 type_dist 只按类型计数、分不出计分/不计分，所以那种口径下不把图文纳入校验（宁漏勿误）。"""
+    if scope == "tuwen":
+        return {"图文"}
+    if scope == "video":
+        return {"视频"}
+    if scope == "ppt":
+        return {"课件"}
+    if scored == "all":
+        return {"视频", "课件", "图文"}
+    return {"视频", "课件"}
+
+
 def save_course_progress(course_name, n_count, scope_remaining, type_dist, target=None,
                          scope="all", scored="only", alt=None):
     """单门课程的即时落盘：每刷完一个条目就调一次，让面板 2 秒内看到变化。
@@ -164,6 +180,15 @@ def save_course_progress(course_name, n_count, scope_remaining, type_dist, targe
         "type_dist": type_dist or {},
         "type_base": dict(saved.get("type_base") or {}),
     }
+    # 一致性护栏：分布里还剩当前范围内的未完成条目，就不能记成「范围内剩余 0、已刷完」。
+    # 典型场景是刷课结束后未完成列表没加载出来，被当成「没目标了」。
+    left_in_scope = sum(int(v or 0) for k, v in (type_dist or {}).items()
+                        if k in scope_type_names(scope, scored))
+    if info["scope_remaining"] <= 0 and left_in_scope > 0:
+        log(f"[{course_name}] 进度校验：类型分布还有 {left_in_scope} 条范围内未完成，"
+            f"不标记为已刷完（剩余按 {left_in_scope} 记）")
+        info["scope_remaining"] = left_in_scope
+        info["done"] = False
     base = info["type_base"]
     for k, v in (type_dist or {}).items():
         base[k] = max(int(base.get(k, 0) or 0), int(v))
@@ -283,23 +308,43 @@ def dismiss_popups(page):
 
 
 def find_course_entries(page):
-    """从“我听的课”列表提取课程卡片（div.lesson-cardS / el-card）"""
+    """从“我听的课”列表提取课程卡片（div.lesson-cardS / el-card）
+
+    卡片 innerText 形如：
+        Python WEB开发技术
+        项全星
+        2026秋-2024级大数据工程技术04班
+    课程名可能带空格（Python WEB开发技术 / Python Web程序设计实训），所以不能按空格截断，
+    这里直接取第一行有效文本作为课程名；txt 保留整段，用于识别学期。"""
     try:
         return page.evaluate(
             """() => {
                 const out = [];
                 const seen = new Set();
+                const NOISE = /^(进行中|已结束|未开始|学习中|已归档|已结课|待开课)$/;
                 for (const el of document.querySelectorAll('div')) {
                     const cls = (el.className || '').toString();
                     if (!/(lesson-card|box-card)/i.test(cls)) continue;
-                    const txt = (el.innerText || '').trim().replace(/\\s+/g, ' ');
-                    if (!txt || txt.length < 5) continue;
+                    const raw = (el.innerText || '').trim();
+                    if (!raw) continue;
+                    const lines = raw.split('\\n').map(s => s.trim()).filter(Boolean);
+                    const flat = lines.join(' ').replace(/\\s+/g, ' ');
+                    if (!flat || flat.length < 5) continue;
                     // 只按学期识别（秋/春），不要求含"班"——避免不含"班"的课程卡片整门被丢
-                    if (!/(秋|春)/.test(txt)) continue;
-                    const key = txt.slice(0, 30);
+                    if (!/(秋|春)/.test(flat)) continue;
+                    const key = flat.slice(0, 30);
                     if (seen.has(key)) continue;
                     seen.add(key);
-                    out.push({txt: txt.slice(0, 120), cls: cls.slice(0, 80)});
+                    // 课程名 = 第一行既不是状态徽标、也不是学期行的文本
+                    let name = '';
+                    for (const l of lines) {
+                        if (NOISE.test(l)) continue;
+                        if (/^20\\d{2}(春|秋)/.test(l)) break;
+                        name = l;
+                        break;
+                    }
+                    out.push({txt: flat.slice(0, 120), name: name.slice(0, 60),
+                              cls: cls.slice(0, 80)});
                 }
                 return out;
             }"""
@@ -307,6 +352,14 @@ def find_course_entries(page):
     except Exception as e:
         log(f"find_course_entries 失败: {e}")
         return []
+
+
+def entry_name(entry):
+    """课程名：优先用卡片标题行，旧数据没有 name 字段时回退到按空格取第一段"""
+    name = (entry.get("name") or "").strip()
+    if name:
+        return name
+    return (entry.get("txt") or "").split(" ")[0]
 
 
 SEMESTER_RE = re.compile(r"(20\d{2})(春|秋)")
@@ -834,7 +887,7 @@ def study_one(page, context, item, dwell, unfinished_url, quick=False):
 
 def open_course(page, entry):
     """从课程列表页点击进入课程，返回课程名（找不到卡片时关弹窗+刷新重试）"""
-    course_name = entry["txt"].split(" ")[0]
+    course_name = entry_name(entry)
     log(f"进入课程: {entry['txt'][:60]}")
     card = page.locator("div.lesson-cardS").filter(has_text=course_name).first
     for attempt in range(3):
@@ -861,6 +914,57 @@ def open_course(page, entry):
     raise RuntimeError(f"多次重试仍无法进入课程 {course_name}")
 
 
+def in_scope_item(t, only="all", scored="only", mode=None):
+    """单条待办是否在当前范围/口径内可刷（抽成模块级便于自测）。
+
+    only   = all（视频+课件+图文）/ video / ppt / tuwen
+    scored = only（只计分）/ all（含不计分）
+    图文：计分图文两个口径都算；不计分图文只有「含不计分」才读；只刷图文时不看计分。"""
+    mode = scored if mode is None else mode
+    ttype = t.get("type")
+    if ttype == "图文":
+        if only == "tuwen":
+            return True
+        if only != "all":
+            return False
+        return bool(t.get("scored")) or mode == "all"
+    if ttype in ("视频", "课件"):
+        if only == "tuwen":
+            return False
+        if not (t.get("scored") or mode == "all"):
+            return False
+        if only == "video":
+            return ttype == "视频"
+        if only == "ppt":
+            return ttype == "课件"
+        return True
+    return False
+
+
+def recalc_after_refresh(state_now, done_name, done_ok, targets_old, targets_all_old,
+                         items_now, targets_now, in_scope, visited,
+                         type_cnt, type_cnt_all, count_types, scored):
+    """刷完一条后重载未完成列表，折算新的目标清单与分类型分布。
+
+    state_now == "fail"（列表没读出来）时不做清零：只把刚处理完的那一条从旧清单里去掉，
+    分布沿用开刷时的快照。否则「读不到列表」会被当成「范围内剩余 0」，进而误标「已刷完」。
+    返回 (targets, targets_all, type_now, n_count, type_all_now, n_count_all)。"""
+    if state_now == "fail":
+        keep = [x for x in targets_old if not (done_ok and x["name"] == done_name)]
+        if done_ok:
+            keep_all = [x for x in targets_all_old if x["name"] != done_name]
+        else:
+            keep_all = list(targets_all_old)
+        return (keep, keep_all, dict(type_cnt), sum(type_cnt.values()),
+                dict(type_cnt_all), sum(type_cnt_all.values()))
+    targets = [x for x in targets_now if in_scope(x) and x["name"] not in visited]
+    targets_all = [x for x in targets_now if in_scope(x, "all") and x["name"] not in visited]
+    type_now = count_types(items_now, scored)
+    type_all_now = count_types(items_now, "all")
+    return (targets, targets_all, type_now, sum(type_now.values()),
+            type_all_now, sum(type_all_now.values()))
+
+
 def study_course(page, context, entry, dwell, max_lessons, quick=False, only="all", scored="only"):
     """刷单门课程：进课程 -> 未完成 -> 逐个刷目标。返回 (本次刷完数, 该课剩余目标数, 目标总数, 类型分布, 统计条目数)
     only   = all（视频+课件）/ video（只刷视频）/ ppt（只刷课件）/ tuwen（只刷图文）
@@ -881,25 +985,7 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False, only="al
 
     def in_scope(t, mode=None):
         """mode：统计/刷课口径，默认用本次运行的 scored；另一口径用来算「含不计分」那套数"""
-        mode = scored if mode is None else mode
-        ttype = t.get("type")
-        if ttype == "图文":
-            # 只刷图文：只要未读就刷（图文通常标不计分，这里不受 scored 开关影响）
-            if only == "tuwen":
-                return True
-            # 图文：只有勾了「含不计分」才读，且只读不计分的那批（计分图文沿用原行为不动）
-            return only == "all" and mode == "all" and not t.get("scored")
-        if ttype in ("视频", "课件"):
-            if only == "tuwen":
-                return False
-            if not (t.get("scored") or mode == "all"):
-                return False
-            if only == "video":
-                return ttype == "视频"
-            if only == "ppt":
-                return ttype == "课件"
-            return True
-        return False
+        return in_scope_item(t, only, scored, mode)
 
     raw_targets = list(targets)
     targets = [t for t in raw_targets if in_scope(t)]
@@ -954,7 +1040,8 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False, only="al
             return 0, 0, 0, type_cnt, n_count, alt_snapshot(0)
         if state == "fail":
             log(f"[{course_name}] 多次重试（5 次）后待办仍为空，按无任务处理（之后刷课跳过，下次检查重新评估）。")
-            return 0, 0, 0, type_cnt, n_count, None
+            # remaining 返回 None：worker 那边会「跳过、进度记录保持不变」，绝不把进度写成剩余 0
+            return 0, None, 0, type_cnt, n_count, None
         log(f"[{course_name}] 范围「{scope_txt}」内没有可刷目标（其他类型可能仍有待办），本课本次跳过。")
         _alt = alt_snapshot(len(targets_all))
         save_course_progress(course_name, n_count, 0, type_cnt, target=0, scope=only, scored=scored, alt=_alt)
@@ -985,6 +1072,7 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False, only="al
             log(f"跳过已处理过的条目: {t['name']}")
             continue
         log(f"--- {course_name} 进度 {i + 1}/{total} ---")
+        ok = False                       # 每条重置：异常时不能让上一条的 True 串到这一条
         try:
             ok = study_one(page, context, t, dwell, unfinished_url)
             if ok:
@@ -997,25 +1085,28 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False, only="al
         try:
             page.goto(unfinished_url, timeout=60000, wait_until="domcontentloaded")
             items_now, targets_now, state_now = refresh_todo_list(page)
-            targets = [t for t in targets_now if in_scope(t) and t["name"] not in visited]
-            targets_all = [t for t in targets_now if in_scope(t, "all") and t["name"] not in visited]
-            # 每刷完一个条目就把进度写盘，面板 2 秒内即可看到变化
-            if items_now or state_now != "fail":
-                type_now = count_types(items_now, scored)
-                n_count = sum(type_now.values())
-                type_all_now = count_types(items_now, "all")
-                n_count_all = sum(type_all_now.values())
-            else:
-                type_now = type_cnt          # 列表读取失败：沿用开刷时的分布，避免误清空
-                n_count = sum(type_cnt.values())
-                type_all_now = type_cnt_all
-                n_count_all = sum(type_cnt_all.values())
+            if state_now == "fail":
+                # 慢加载很常见：再等 10 秒重读一轮，别急着当「没目标了」
+                log(f"[{course_name}] 待办列表没读出来，再等 10 秒重读……")
+                page.wait_for_timeout(10000)
+                items_now, targets_now, state_now = refresh_todo_list(page, retries=2, wait=3000)
+            if state_now == "fail":
+                # 仍然读不到：绝不能拿空列表把「剩余」清零（那会误标「已刷完」）。
+                # 只把刚处理完的那一条从旧清单里去掉，其余沿用上一次已知值，本课本次中止。
+                log(f"[{course_name}] 未完成列表始终加载不出来：按已刷 {done} 条估计，"
+                    f"本课本次中止（剩余未清零，下次检查会再校准）")
+            targets, targets_all, type_now, n_count, type_all_now, n_count_all = \
+                recalc_after_refresh(state_now, t["name"], ok, targets, targets_all,
+                                     items_now, targets_now, in_scope, visited,
+                                     type_cnt, type_cnt_all, count_types, scored)
             save_course_progress(course_name, n_count, len(targets), type_now, target=n_all,
                                  scope=only, scored=scored,
                                  alt={"total": n_count_all, "target": len(targets_all),
                                       "scope_remaining": len(targets_all),
                                       "type_dist": type_all_now})
             log(f"[{course_name}] 已刷 {done} 条，剩 {len(targets)} 条（进度已落盘）")
+            if state_now == "fail":
+                break                        # 列表不可读：结束本课，别拿空清单继续判完成
             if not targets:
                 log(f"[{course_name}] 范围「{scope_txt}」内已无目标条目，本次完成。")
                 break
@@ -1210,7 +1301,9 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q, onl
                     break
                 course_name = task["name"]
                 log(f"########## 【{worker_tag}】领取课程：{course_name} ##########")
-                entry = {"txt": task["txt"]}
+                # name 必须一起带上：课程名可能含空格（Python WEB开发技术），
+                # 丢了 name 就只能按空格截断，会点错同名前缀的那门课
+                entry = {"txt": task["txt"], "name": task.get("name") or ""}
                 try:
                     done, remaining, n_target, type_dist, n_scored, alt = study_course(
                         page, context, entry, dwell, max_lessons, quick=quick, only=only,
@@ -1257,6 +1350,12 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q, onl
                 info["target"] = max(int(info.get("target", 0) or 0), n_target)
                 info["scope_remaining"] = remaining
                 info["done"] = (remaining == 0)
+                # 同口径护栏：分布里还有范围内未完成条目时，不能被记成「已刷完」
+                left_in_scope = sum(int(v or 0) for k, v in (type_dist or {}).items()
+                                    if k in scope_type_names(only, scored))
+                if info["scope_remaining"] <= 0 and left_in_scope > 0:
+                    info["scope_remaining"] = left_in_scope
+                    info["done"] = False
                 info["type_dist"] = type_dist
                 # 分类型基线（各类型的"总数"）：只增不减，首次见到该类型时以当时剩余数为基准，
                 # 之后 GUI 用 基线 - 当前剩余 得到"该类已刷多少"。页面只给未完成列表，没有基线算不出完成数。
@@ -1337,14 +1436,22 @@ def init_task_pool(entries, skip_no_task=False, only="all", scored="only"):
             for n in sorted(no_task_names):
                 log(f"  - {n}")
     tasks = []
+    name_count = {}
     for e in entries:
-        name = e["txt"].split(" ")[0]
+        name = entry_name(e)
+        name_count[name] = name_count.get(name, 0) + 1
         if name in no_task_names:
             continue
         tasks.append(
             {"name": name, "txt": e["txt"],
              "status": "pending", "owner": ""}
         )
+    dupes = {n: c for n, c in name_count.items() if c > 1}
+    if dupes:
+        log("注意：课程名重复，这些课可能被混到一起：")
+        for n, c in sorted(dupes.items()):
+            log(f"  - {n} ×{c}（各卡片原文："
+                + "；".join(e["txt"][:50] for e in entries if entry_name(e) == n) + "）")
     try:
         with open(TASKS_FILE, "w", encoding="utf-8") as f:
             json.dump({"updated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
