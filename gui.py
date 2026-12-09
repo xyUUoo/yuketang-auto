@@ -21,17 +21,17 @@ import urllib.request
 
 import auto  # 内嵌核心刷课逻辑（打包后随本程序一起分发）
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPalette, QTextCursor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSplitter,
     QStackedWidget, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
 # ---- 版本与更新检查 ----
-APP_VERSION = "1.0.16"        # 每次发新版前手动递增
+APP_VERSION = "1.0.27"        # 每次发新版前手动递增
 GITHUB_REPO = "xyUUoo/yuketang-auto"
 GITHUB_RELEASE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
@@ -39,6 +39,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AUTO_PY = os.path.join(BASE_DIR, "auto.py")
 PROGRESS_FILE = os.path.join(BASE_DIR, "progress.json")
 PAUSE_FILE = os.path.join(BASE_DIR, "pause.flag")
+STOP_FILE = os.path.join(BASE_DIR, "stop.flag")
+# 刷课范围（GUI 下拉 → auto.py --only）
+ONLY_CHOICES = [("全部（视频+课件）", "all"), ("只刷视频", "video"), ("只刷课件", "ppt"), ("只刷图文", "tuwen")]
 IGNORE_FILE = os.path.join(BASE_DIR, "ignored_update.txt")
 LOG_FILE = os.path.join(BASE_DIR, "log.txt")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
@@ -50,8 +53,14 @@ FROZEN = bool(getattr(sys, "frozen", False))
 if FROZEN:
     BASE_DIR = os.path.dirname(sys.executable)
     PYTHON = None
+    # 打包后 __file__ 在 _MEIPASS 临时目录里，凡是用 BASE_DIR 拼的路径都必须重算，
+    # 否则 stop.flag / pause.flag 会写进临时包目录，--auto-cli 子进程永远看不到（结束只能靠强杀）
     PROGRESS_FILE = os.path.join(BASE_DIR, "progress.json")
     LOG_FILE = os.path.join(BASE_DIR, "log.txt")
+    PAUSE_FILE = os.path.join(BASE_DIR, "pause.flag")
+    STOP_FILE = os.path.join(BASE_DIR, "stop.flag")
+    SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+    IGNORE_FILE = os.path.join(BASE_DIR, "ignored_update.txt")
     # 当前正在运行的程序本身：用户改过 exe 文件名也跟随（更新安装用这个名字替换/杀进程）
     APP_EXE = sys.executable
     APP_NAME = os.path.basename(sys.executable)
@@ -126,9 +135,11 @@ ROW_H = 44
 # 类型展示优先级：视频最关心，其余依次；未列出的排在最后
 TYPE_ORDER = ("视频", "课件", "作业", "讨论", "考试", "图文", "开放型作业")
 
-# 表头：宽窗全称，窄窗用短词（窄列放不下）
+# 表头：宽窗全称，窄窗用短词（窄列放不下）；第六列按计分口径分两版
 COL_HEADERS = ["课程", "总目标", "剩余", "完成度", "状态", "类型分布（计分）"]
-COL_HEADERS_NARROW = ["课程", "目标", "剩余", "完成度", "状态", "类型分布"]
+COL_HEADERS_ALL = ["课程", "总目标", "剩余", "完成度", "状态", "类型分布"]
+COL_HEADERS_NARROW = ["课程", "目标", "剩余", "完成度", "状态", "分布（计分）"]
+COL_HEADERS_NARROW_ALL = ["课程", "目标", "剩余", "完成度", "状态", "分布"]
 
 
 def sorted_types(d):
@@ -203,9 +214,12 @@ QTableWidget {
     border: 1px solid %(border)s; border-radius: 8px;
     gridline-color: %(border_subtle)s; font-size: 13px;
     selection-background-color: %(sel_row)s; selection-color: %(t1)s;
+    /* 只保留整行高亮，不画当前格的焦点框（那圈小方框） */
+    outline: 0;
 }
 QTableWidget::item { padding: 0 6px; }
 QTableWidget::item:selected { background-color: %(sel_row)s; color: %(t1)s; }
+QTableWidget::item:focus { border: none; outline: 0; }
 QHeaderView::section {
     background-color: %(header)s; color: %(t2)s; border: none;
     border-bottom: 1px solid %(border)s; padding: 8px 6px;
@@ -381,6 +395,7 @@ class Console(QMainWindow):
         self.running_mode = ""
         self.status_key = ""
         self._manual_stop = False
+        self._stop_deadline = 0.0
         # 第 5 层：表格 diff 缓存与控件复用
         self._order = []            # 当前表格中课程名的顺序
         self._rows = {}             # name -> row
@@ -466,6 +481,8 @@ class Console(QMainWindow):
         delegate = ElideDelegate(self.table)
         self.table.setItemDelegateForColumn(0, delegate)
         self.table.setItemDelegateForColumn(5, delegate)
+        # 点最后一行下面的空白处要能取消选中（Qt 默认不会清选中）
+        self.table.viewport().installEventFilter(self)
         self.table_stack.addWidget(self.table)
 
         # 第 7 层 · 空态占位（progress.json 缺失/损坏时整页替换，不残留旧行）
@@ -533,6 +550,33 @@ class Console(QMainWindow):
         self.parallel_box.setCurrentIndex(0)
         self.parallel_box.setMinimumWidth(60)
 
+        # 范围：全部 / 只刷视频 / 只刷课件（选择记入 settings.json，下次沿用）
+        self.lbl_only = QLabel("范围：")
+        self.lbl_only.setObjectName("fieldLabel")
+        self.only_box = QComboBox()
+        for text, key in ONLY_CHOICES:
+            self.only_box.addItem(text, key)
+        self.only_box.setMinimumWidth(132)
+        self.only_box.setToolTip("只刷视频 / 只刷课件：本次只处理所选类型，面板的总目标与剩余仍按统计口径（计分 / 含不计分）统计")
+        saved_only = (load_settings().get("only") or "all")
+        idx = self.only_box.findData(saved_only)
+        self.only_box.setCurrentIndex(idx if idx >= 0 else 0)
+
+        # 计分口径：默认只刷计分条目；勾上后不计分的视频/课件/未读图文也一起刷
+        self.chk_unscored = QCheckBox("含不计分")
+        self.chk_unscored.setMinimumWidth(96)
+        self.chk_unscored.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_unscored.setToolTip(
+            "勾选后：不计分的视频、课件、未读图文也一起刷，面板的总目标/剩余/完成度同步按含不计分统计")
+        self.chk_unscored.setChecked((load_settings().get("scored") or "only") == "all")
+        # 勾上「含不计分」：面板立刻切成同一份检查结果里的含不计分口径，取消再切回来
+        self.chk_unscored.toggled.connect(self._refresh_all_label)
+        self.chk_unscored.toggled.connect(self._on_scored_toggled)
+        self._refresh_all_label()
+        # 只刷图文时口径必然是「含不计分」，勾选框直接禁用，避免看着像还得再勾一次
+        self.only_box.currentIndexChanged.connect(self._sync_scored_box)
+        self._sync_scored_box()
+
         self.btn_start = QPushButton("开始刷课")
         self.btn_start.setObjectName("startBtn")
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -582,32 +626,119 @@ class Console(QMainWindow):
         super().resizeEvent(event)
         # resize() 在控件构造完成前就会触发一次，需保护
         if hasattr(self, "ctrl_grid"):
-            wide = self.width() >= 940
-            self._apply_col_widths(wide)
-            self._relayout_ctrl(wide)
+            # 表格列宽只看窗口宽窄；控制栏单行/两行另外按实际可用宽度决定
+            self._apply_col_widths(self.width() >= 940)
+            self._relayout_ctrl(self.width() >= 940)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange and hasattr(self, "only_box"):
+            # 系统改字号后下拉框要按新字体重算宽度，否则文案被截
+            self._fit_only_box()
+            self._sync_scored_box_width()
+            self._relayout_ctrl(self.width() >= 940)
+
+    def eventFilter(self, obj, event):
+        """点表格空白处（不在任何一行上）取消选中，让整行高亮消失"""
+        if obj is self.table.viewport() and event.type() == QEvent.Type.MouseButtonPress:
+            if not self.table.indexAt(event.position().toPoint()).isValid():
+                self.table.clearSelection()
+                self.table.setCurrentIndex(QModelIndex())
+                return True
+        return super().eventFilter(obj, event)
 
     def _apply_col_widths(self, wide):
         """窄窗同步收缩各定宽列，把余量留给类型分布（否则 900 宽下只剩 50 余像素）"""
-        if getattr(self, "_cols_wide", None) == wide:
+        key = (wide, self._scored_key() == "all")
+        if getattr(self, "_cols_key", None) == key:
             return
+        self._cols_key = key
         self._cols_wide = wide
         widths = (156, 52, 46, 142, 76) if wide else (120, 44, 42, 112, 64)
         self.table.setColumnWidth(0, widths[0])
         for col, w in zip((1, 2, 3, 4), widths[1:]):
             self.table.setColumnWidth(col, w)
-        # 窄窗列窄，表头换成短词，避免"总目标""类型分布（计分）"被切一半
-        heads = COL_HEADERS if wide else COL_HEADERS_NARROW
+        # 窄窗列窄，表头换成短词，避免"总目标""类型分布（计分）"被切一半；
+        # 勾了「含不计分」时这一列不再标"计分"，直接叫类型分布
+        with_all = key[1]
+        if wide:
+            heads = COL_HEADERS_ALL if with_all else COL_HEADERS
+        else:
+            heads = COL_HEADERS_NARROW_ALL if with_all else COL_HEADERS_NARROW
         self.table.setHorizontalHeaderLabels(heads)
 
+    def _refresh_headers(self):
+        """只重刷表头（切勾选框时用），不动列宽与行内容"""
+        self._cols_key = None
+        self._apply_col_widths(self.width() >= 940)
+
     def _relayout_ctrl(self, wide):
-        """宽窗单行、窄窗两行（参数一行、动作+状态一行）。只在跨越阈值时重排"""
-        if self._ctrl_wide == wide:
-            return
-        self._ctrl_wide = wide
+        """宽窗单行、窄窗两行；真正排一遍再量位置，谁要贴上前一个框了就换行。
+        两行还塞不下（字体放大 / 窗口很小）再退回三行：勾选框下沉到按钮那行"""
+        mode = self._pick_mode(wide)
+        if mode != getattr(self, "_built_mode", None):
+            self._build_ctrl_grid(*mode)
+            self._built_mode = mode
+        self._ctrl_mode = mode
+        self._ctrl_wide = mode[0]
+
+    def _pick_mode(self, wide):
+        # 先按当前字体把下拉框 / 勾选框宽度校准，再排一遍量位置
+        self._fit_only_box()
+        self._sync_scored_box_width()
+        if wide and self._layout_fits(True):
+            return (True, False)
+        if self._layout_fits(False, tight=False):
+            return (False, False)
+        self._layout_fits(False, tight=True)
+        return (False, True)
+
+    def _layout_fits(self, wide, tight=False):
+        """按实际排布量一遍：同一行内任意两控件间距 < 6px 或末控件超出控制栏即算放不下"""
+        self._build_ctrl_grid(wide, tight)
+        self._built_mode = (wide, tight)
+        self.ctrl_grid.activate()
+        order = (self.lbl_lessons, self.lessons_box, self.lbl_parallel, self.parallel_box,
+                 self.lbl_only, self.only_box, self.chk_unscored, self.btn_start,
+                 self.btn_pause, self.btn_end, self.btn_status, self.btn_refresh,
+                 self.status_lbl)
+        rows = {}
+        for w in order:
+            if not w.isVisible():
+                return True  # 窗口还没显示，量不出来，先按放得下处理，显示后 resizeEvent 会再判
+            r = w.geometry()
+            rows.setdefault(r.top() // 20, []).append((r.left(), r.width()))
+        limit = self.ctrl.width() if self.ctrl.isVisible() else self._ctrl_avail()
+        for row in rows.values():
+            row.sort()
+            prev_right = None
+            for left, width in row:
+                if prev_right is not None and left < prev_right + 6:
+                    return False
+                prev_right = left + width
+            if prev_right > limit + 4:
+                return False
+        return True
+
+    def _wide_need(self):
+        """单行布局大致需要多宽（各控件 sizeHint 相加 + 列间距），供测试与调试参考"""
+        widgets = (self.lbl_lessons, self.lessons_box, self.lbl_parallel, self.parallel_box,
+                   self.lbl_only, self.only_box, self.chk_unscored, self.btn_start,
+                   self.btn_pause, self.btn_end, self.btn_status, self.btn_refresh,
+                   self.status_lbl)
+        spacing = max(0, self.ctrl_grid.spacing())
+        return sum(max(w.sizeHint().width(), w.minimumSizeHint().width()) for w in widgets) \
+            + spacing * (len(widgets) - 1) + 24
+
+    def _ctrl_avail(self):
+        """控制栏可用宽度（扣掉卡片左右内边距和留白）"""
+        return max(0, self.width() - 56)
+
+    def _build_ctrl_grid(self, wide, tight=False):
         g = self.ctrl_grid
         while g.count():
             g.takeAt(0)
-        for c in range(12):
+        for c in range(15):
             g.setColumnStretch(c, 0)
         if wide:
             self.ctrl.setMinimumHeight(52)
@@ -615,13 +746,34 @@ class Console(QMainWindow):
             g.addWidget(self.lessons_box, 0, 1)
             g.addWidget(self.lbl_parallel, 0, 2)
             g.addWidget(self.parallel_box, 0, 3)
-            g.addWidget(self.btn_start, 0, 4)
-            g.addWidget(self.btn_pause, 0, 5)
-            g.addWidget(self.btn_end, 0, 6)
-            g.addWidget(self.btn_status, 0, 7)
-            g.addWidget(self.btn_refresh, 0, 8)
-            g.setColumnStretch(9, 1)
-            g.addWidget(self.status_lbl, 0, 10)
+            g.addWidget(self.lbl_only, 0, 4)
+            g.addWidget(self.only_box, 0, 5)
+            g.addWidget(self.chk_unscored, 0, 6)
+            g.addWidget(self.btn_start, 0, 7)
+            g.addWidget(self.btn_pause, 0, 8)
+            g.addWidget(self.btn_end, 0, 9)
+            g.addWidget(self.btn_status, 0, 10)
+            g.addWidget(self.btn_refresh, 0, 11)
+            g.setColumnStretch(12, 1)
+            g.addWidget(self.status_lbl, 0, 13)
+        elif tight:
+            # 三行：参数 / 勾选框 + 五个按钮，字体放大后也不会互相压住
+            self.ctrl.setMinimumHeight(136)
+            g.addWidget(self.lbl_lessons, 0, 0)
+            g.addWidget(self.lessons_box, 0, 1)
+            g.addWidget(self.lbl_parallel, 0, 2)
+            g.addWidget(self.parallel_box, 0, 3)
+            g.addWidget(self.lbl_only, 0, 4)
+            g.addWidget(self.only_box, 0, 5)
+            g.addWidget(self.status_lbl, 0, 8,
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            g.addWidget(self.chk_unscored, 1, 0)
+            g.addWidget(self.btn_start, 1, 1)
+            g.addWidget(self.btn_pause, 1, 2)
+            g.addWidget(self.btn_end, 1, 3)
+            g.addWidget(self.btn_status, 1, 4)
+            g.addWidget(self.btn_refresh, 1, 5)
+            g.setColumnStretch(8, 1)
         else:
             # 窄窗两行：参数一行、动作+状态一行，最小高度必须够两行，否则第二行被裁
             self.ctrl.setMinimumHeight(96)
@@ -629,8 +781,11 @@ class Console(QMainWindow):
             g.addWidget(self.lessons_box, 0, 1)
             g.addWidget(self.lbl_parallel, 0, 2)
             g.addWidget(self.parallel_box, 0, 3)
-            # 拉伸只给第 5 列：状态胶囊右对齐不被拉长，"刷新"也不再被撑宽
-            g.addWidget(self.status_lbl, 0, 5,
+            g.addWidget(self.lbl_only, 0, 4)
+            g.addWidget(self.only_box, 0, 5)
+            g.addWidget(self.chk_unscored, 0, 6)
+            # 拉伸只给最后一列：状态胶囊右对齐不被拉长
+            g.addWidget(self.status_lbl, 0, 8,
                         Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             g.addWidget(self.btn_start, 1, 0)
             g.addWidget(self.btn_pause, 1, 1)
@@ -638,8 +793,7 @@ class Console(QMainWindow):
             g.addWidget(self.btn_status, 1, 3)
             g.addWidget(self.btn_refresh, 1, 4)
             g.setColumnStretch(4, 0)
-            g.setColumnStretch(5, 1)
-        self.ctrl.updateGeometry()
+            g.setColumnStretch(8, 1)
 
     def _open_settings(self):
         dlg = SettingsDialog(self)
@@ -939,13 +1093,26 @@ class Console(QMainWindow):
             self.table.setCellWidget(row, 3, holder)
 
     def _update_row(self, row, name, info, running_names, is_running):
-        total = int(info.get("total", 0) or 0)
-        remain = int(info.get("remaining", 0) or 0)
-        done = bool(info.get("done"))
-        done_n = max(0, total - remain) if total else 0
+        # 勾了「含不计分」就用同一份检查结果里的含不计分口径，没有这套数据（旧记录）就退回只计分
+        use_all = self._scored_key() == "all" and info.get("total_all") is not None
+
+        def pick(key, key_all, default=0):
+            if use_all and info.get(key_all) is not None:
+                return info.get(key_all)
+            return info.get(key, default)
+
+        total = int(pick("total", "total_all") or 0)          # 总目标：该口径下条目数
+        remain = int(pick("remaining", "remaining_all") or 0)  # 剩余：该口径还剩几条
+        target = int(pick("target", "target_all") or 0)        # 当前范围内的目标总数
+        scope_remain = pick("scope_remaining", "scope_remaining_all", None)
+        if scope_remain is None:
+            scope_remain = remain                       # 旧记录没有该字段：退回按剩余算
+        scope_remain = int(scope_remain or 0)
+        # done 必须跟着口径走：只计分那套刷完了，不代表含不计分那套也刷完
+        done = (target > 0 and scope_remain == 0) or (not use_all and bool(info.get("done")))
 
         # 状态（唯一来源：COURSE_STATUS）
-        if total == 0 or int(info.get("target", 0) or 0) == 0:
+        if total == 0 or target == 0:
             skey = "none"
         elif done:
             skey = "done"
@@ -955,15 +1122,18 @@ class Console(QMainWindow):
             skey = "waiting"
         status_text, status_fg, status_bg = COURSE_STATUS[skey]
 
-        td = info.get("type_dist") or {}
+        td = pick("type_dist", "type_dist_all") or {}
         td_items = sorted_types(td)
         td_text = " ".join(f"{k}×{v}" for k, v in td_items) if td_items else "—"
-        ratio = (total - remain) / total if total else 0.0
+        # 完成度只算当前范围（视频/课件）：范围内已刷 / 范围内总数
+        ratio = (target - scope_remain) / target if target else 0.0
+        ratio = max(0.0, min(1.0, ratio))
         pct = int(round(ratio * 100))
-        full = done or (total > 0 and remain == 0)
+        done_n = max(0, target - scope_remain) if target else 0
+        full = done or (target > 0 and scope_remain == 0)
 
         # 分类型完成度：基线（各类型总数）减去当前剩余 = 该类已刷多少
-        tb = info.get("type_base") or {}
+        tb = pick("type_base", "type_base_all") or {}
         sub_text = ""
         if td_items:
             parts = []
@@ -975,7 +1145,7 @@ class Console(QMainWindow):
             parts = [f"{k} {int(base_n)}/{int(base_n)}" for k, base_n in sorted_types(tb)]
             sub_text = " · ".join(parts)
 
-        key = (total, remain, done, skey, td_text, sub_text)
+        key = (total, remain, target, scope_remain, done, skey, td_text, sub_text, use_all)
         if self._cache.get(name) == key:
             return                       # 该行无变化，一个 cell 都不碰
         self._cache[name] = key
@@ -1031,7 +1201,7 @@ class Console(QMainWindow):
             if bar is not None:
                 if bar.value() != pct:
                     bar.setValue(pct)
-                fmt = f"{done_n} / {total}"
+                fmt = f"{done_n} / {target}"
                 if bar.format() != fmt:
                     bar.setFormat(fmt)
                 if bar.property("full") != full:
@@ -1116,6 +1286,7 @@ class Console(QMainWindow):
         self.btn_pause.setText("暂停")
         self.btn_pause.setEnabled(False)
         self.btn_end.setEnabled(False)
+        self.only_box.setEnabled(True); self._sync_scored_box()
 
     # ---------- 控制 ----------
     def launch_runner(self, extra_args, mode_label):
@@ -1124,6 +1295,7 @@ class Console(QMainWindow):
         if self.proc is not None and self.proc.poll() is None:
             self.append_log_note("已有任务在运行，请先点“结束”。")
             return False
+        self._clear_stop_flag()  # 清掉上次遗留的结束标记，避免新任务一启动就被判停
         cmd = auto_cmd(extra_args)
         try:
             self.proc = subprocess.Popen(
@@ -1139,6 +1311,8 @@ class Console(QMainWindow):
         self.btn_pause.setText("暂停")
         self.btn_pause.setEnabled(True)
         self.btn_end.setEnabled(True)
+        self.only_box.setEnabled(False)   # 运行中不允许改范围
+        self.chk_unscored.setEnabled(False)  # 运行中不允许改统计口径
         return True
 
     def start(self):
@@ -1166,15 +1340,101 @@ class Console(QMainWindow):
                 return
         n = self.lessons_box.currentText()
         pn = self.parallel_box.currentText()
+        only = self._only_key()
         extra = []
         if n != "全部":
             extra += ["--max-lessons", n]
         if pn != "1":
             extra += ["--parallel", pn]
-        if not self.launch_runner(extra, f"刷课模式，每门 {n} 条，并行 {pn} 窗口"):
+        if only != "all":
+            extra += ["--only", only]
+        scored_mode = self._scored_key()
+        if scored_mode == "all":
+            extra += ["--scored", "all"]
+        self._save_only(only)
+        self._save_scored(scored_mode)
+        if not self.launch_runner(extra, f"刷课模式（{self._scope_label()}），每门 {n} 条，并行 {pn} 窗口"):
             return
         self.running_mode = "刷课"
         self._set_status("running")
+
+    def _only_key(self):
+        """当前选择的刷课范围：all / video / ppt / tuwen"""
+        data = self.only_box.currentData()
+        return data if data in ("all", "video", "ppt", "tuwen") else "all"
+
+    def _fit_only_box(self):
+        """范围下拉按「只刷视频 / 只刷课件 / 只刷图文」这几个四字选项定宽（「全部（…）」允许省略）"""
+        fm = self.only_box.fontMetrics()
+        short = ["只刷视频", "只刷课件", "只刷图文"]
+        widest = max(fm.horizontalAdvance(t) for t in short)
+        width = max(96, widest + 52)
+        if self.only_box.width() != width:
+            self.only_box.setFixedWidth(width)
+
+    def _sync_scored_box_width(self):
+        """勾选框宽度跟着字号走，系统放大字体后「含不计分」才不会被切"""
+        fm = self.chk_unscored.fontMetrics()
+        self.chk_unscored.setMinimumWidth(max(96, fm.horizontalAdvance("含不计分") + 34))
+
+    def _refresh_all_label(self, *args):
+        """「全部」一档只写两个字，具体范围由右边勾选框和悬停提示说明"""
+        idx = self.only_box.findData("all")
+        if idx < 0:
+            return
+        with_graph = self.chk_unscored.isChecked()
+        self.only_box.setItemText(idx, "全部")
+        self.only_box.setToolTip(
+            "全部：视频+课件+未读图文（含不计分）" if with_graph else
+            "全部：视频+课件；勾上「含不计分」后未读图文也会一起刷")
+        self._fit_only_box()
+
+    def _on_scored_toggled(self, *args):
+        """勾选框只切视图：表头括号跟着变，表格用同一份检查结果里的另一套口径重绘，不重跑检查"""
+        if not hasattr(self, "table"):
+            return
+        self._refresh_headers()
+        self._cache = {}
+        self.refresh_progress()
+
+    def _sync_scored_box(self):
+        """只刷图文时口径必然是「含不计分」：自动勾上并禁用勾选框；其他范围恢复可点"""
+        self._sync_scored_box_width()
+        self._fit_only_box()
+        tuwen = self._only_key() == "tuwen"
+        if tuwen:
+            self.chk_unscored.setChecked(True)
+        running = self.proc is not None and self.proc.poll() is None
+        self.chk_unscored.setEnabled(not tuwen and not running)
+        self.chk_unscored.setToolTip(
+            "只刷图文时图文大多不计分，口径固定为「含不计分」"
+            if tuwen else
+            "勾选后：不计分的视频、课件、未读图文也一起刷，面板的总目标/剩余/完成度同步按含不计分统计")
+        if hasattr(self, "ctrl_grid") and hasattr(self, "btn_start"):
+            self._relayout_ctrl(self.width() >= 940)
+
+    def _scored_key(self):
+        """当前选择的计分口径：only（只算计分）/ all（含不计分）；只刷图文时图文多半不计分，强制按 all"""
+        if self._only_key() == "tuwen":
+            return "all"
+        return "all" if self.chk_unscored.isChecked() else "only"
+
+    def _scope_label(self):
+        """范围 + 计分口径的展示文案"""
+        txt = self.only_box.currentText()
+        if self._only_key() == "tuwen":
+            return txt
+        return txt + ("，含不计分" if self.chk_unscored.isChecked() else "")
+
+    def _save_only(self, key):
+        cfg = load_settings()
+        cfg["only"] = key
+        save_settings(cfg)
+
+    def _save_scored(self, key):
+        cfg = load_settings()
+        cfg["scored"] = key
+        save_settings(cfg)
 
     def _has_progress(self):
         """是否已有进度记录（跑过检查/刷课）"""
@@ -1191,7 +1451,16 @@ class Console(QMainWindow):
         if not FROZEN and not os.path.exists(AUTO_PY):
             self.append_log_note(f"找不到脚本：{AUTO_PY}")
             return
-        if not self.launch_runner(["--quick"], "检查模式：遍历刷新进度，不播放"):
+        only = self._only_key()
+        args = ["--quick"]
+        if only != "all":
+            args += ["--only", only]
+        scored_mode = self._scored_key()
+        if scored_mode == "all":
+            args += ["--scored", "all"]
+        self._save_only(only)
+        self._save_scored(scored_mode)
+        if not self.launch_runner(args, f"检查模式（{self._scope_label()}）：遍历刷新进度，不播放"):
             return
         self.running_mode = "检查"
         self._set_status("checking")
@@ -1220,14 +1489,58 @@ class Console(QMainWindow):
             self.append_log_note("已发送「暂停」指令，当前条目暂停播放，进度不计入。")
 
     def end_now(self):
-        """结束：彻底关闭刷课脚本 + 所有刷课用的 Edge 浏览器 + 残留进程"""
+        """结束：先发 stop.flag 让脚本自己收尾（落盘进度 + 关浏览器），超时再强杀兜底"""
         self._clear_pause()
         self._manual_stop = True
-        self.stop()
         self.btn_pause.setText("暂停")
         self.btn_pause.setEnabled(False)
         self.btn_end.setEnabled(False)
-        self.append_log_note("已结束：刷课脚本与浏览器均已关闭。")
+        self.only_box.setEnabled(True); self._sync_scored_box()
+        if self.proc is None or self.proc.poll() is not None:
+            self.stop()
+            self.append_log_note("已结束：刷课脚本与浏览器均已关闭。")
+            return
+        try:
+            with open(STOP_FILE, "w", encoding="utf-8") as f:
+                f.write("1")
+        except Exception as e:
+            self.append_log_note(f"发送结束指令失败，直接强制清理: {e}")
+            self.stop()
+            return
+        self._stop_deadline = time.time() + 20
+        self.append_log_note("已发送「结束」指令：正在保存进度并关闭浏览器（最多等 20 秒）…")
+        QTimer.singleShot(500, self._stop_watch)
+
+    def _stop_watch(self):
+        """轮询等待脚本优雅退出；超过 20 秒仍未退出则强杀进程树"""
+        p = self.proc
+        if p is not None and p.poll() is None:
+            if time.time() < self._stop_deadline:
+                QTimer.singleShot(500, self._stop_watch)
+                return
+            self.append_log_note("脚本未在 20 秒内退出，强制清理进程。")
+            self.stop()
+            self.btn_pause.setText("暂停")
+            self.btn_pause.setEnabled(False)
+            self.btn_end.setEnabled(False)
+            self._clear_stop_flag()
+            return
+        self.proc = None
+        self._run_cleanup()  # 兜底清残留 Edge（正常退出时通常已无残留）
+        self._set_status("stopped")
+        self.append_log_note("已结束：进度已保存，浏览器已关闭。")
+        self.btn_pause.setText("暂停")
+        self.btn_pause.setEnabled(False)
+        self.btn_end.setEnabled(False)
+        self.only_box.setEnabled(True); self._sync_scored_box()
+        self._clear_stop_flag()
+
+    def _clear_stop_flag(self):
+        try:
+            if os.path.exists(STOP_FILE):
+                os.remove(STOP_FILE)
+        except Exception:
+            pass
 
     def _clear_pause(self):
         try:
@@ -1255,11 +1568,14 @@ class Console(QMainWindow):
                 except Exception:
                     continue
                 hit = False
+                if proc.pid == os.getpid():
+                    continue  # 绝不误杀 GUI 自身
                 if "yuketang" in name and ("--auto-cli" in cmd or "--multiprocessing-fork" in cmd):
                     hit = True
                 elif name == "msedge.exe" and "edge_profile" in cmd:
                     hit = True
-                elif name.startswith("python") and "yuketang" in cmd:
+                elif (name.startswith("python") and "yuketang" in cmd
+                      and ("auto.py" in cmd or "--auto-cli" in cmd)):
                     hit = True
                 if hit:
                     try:
@@ -1304,6 +1620,7 @@ foreach ($p in $ms) { & taskkill /f /t /pid $p.ProcessId 2>$null | Out-Null }
                 pass
         self.proc = None
         self._run_cleanup()
+        self._clear_stop_flag()
         self._set_status("stopped")
         self.append_log_note("已手动停止，并清理了残留进程。")
 

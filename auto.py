@@ -15,12 +15,13 @@
   每个 worker 独立 Edge 窗口 + 独立静音，进度记录带锁合并写入
 
 用法:
-    python auto.py                       # 串行刷所有课程的未完成视频
+    python auto.py                       # 串行刷所有课程的未完成视频 + 课件
     python auto.py --parallel 3          # 3 门课程同时刷（最多 3 个窗口）
     python auto.py --course 分布式数据库技术   # 只刷指定课程
     python auto.py --status              # 只看进度记录，不刷课
-    python auto.py --dwell 8             # 课件每页停留秒数（默认 10，视频用不到）
+    python auto.py --dwell 3             # 课件每页停留秒数（默认 3，视频用不到）
     python auto.py --max-lessons 3       # 每门课程最多刷几个条目（0=全部）
+    python auto.py --only ppt            # 只刷课件（all=视频+课件，video=只刷视频）
     python auto.py --headless            # 完全无头模式（不显示窗口）
 """
 import argparse
@@ -29,6 +30,7 @@ import datetime
 import json
 import multiprocessing
 import os
+import queue
 import re
 import shutil
 import sys
@@ -73,12 +75,22 @@ def load_progress():
 
 
 def save_progress(prog):
+    """原子写：先写临时文件再 os.replace，避免中途被杀留下半个损坏的 progress.json"""
     prog["updated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    tmp = PROGRESS_FILE + ".tmp"
     try:
-        with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(prog, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PROGRESS_FILE)
     except Exception as e:
         log(f"保存进度记录失败: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 def save_progress_merge(updates):
@@ -99,8 +111,12 @@ def save_progress_merge(updates):
         prog = load_progress()
         prog["courses"].update(updates)
         prog["updated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        with open(PROGRESS_FILE, "w", encoding="utf-8") as f:
+        tmp = PROGRESS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(prog, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, PROGRESS_FILE)
     except Exception as e:
         log(f"保存进度记录失败: {e}")
     finally:
@@ -110,6 +126,64 @@ def save_progress_merge(updates):
                 os.remove(lock_path)
             except Exception:
                 pass
+
+
+def save_course_progress(course_name, n_count, scope_remaining, type_dist, target=None,
+                         scope="all", scored="only", alt=None):
+    """单门课程的即时落盘：每刷完一个条目就调一次，让面板 2 秒内看到变化。
+    只写本课程，带锁合并，不动其他窗口正在刷的课程。
+    口径：
+      n_count   = 当前统计口径下的条目总数（scored=only 只算计分；scored=all 含不计分）
+                  → 面板「总目标」，同一口径内只增不减
+      remaining = 同口径下还剩几条 → 面板「剩余」
+      target / scope_remaining = 当前范围内可刷目标总数与剩余 → 面板「完成度」
+      换范围或换统计口径时按新口径重算，避免旧口径的大数字把新口径顶高。
+      alt       = 同一份解析结果里的「含不计分」口径快照 {total,target,scope_remaining,type_dist}，
+                  勾选框切换时面板直接用它重绘，不必再跑一次检查"""
+    saved = {}
+    try:
+        saved = load_progress().get("courses", {}).get(course_name, {}) or {}
+    except Exception:
+        saved = {}
+    same_ctx = ((saved.get("scope") or "all") == scope
+                and (saved.get("scored") or "only") == scored)
+    same_cnt = (saved.get("scored") or "only") == scored
+    target_new = int(target or 0)
+    target_old = int(saved.get("target", 0) or 0) if same_ctx else 0
+    # 总目标只看统计口径：换范围（只刷视频/只刷课件）不动它，换计分口径才重算
+    total_old = int(saved.get("total", 0) or 0) if same_cnt else 0
+    info = {
+        "scope": scope,
+        "scored": scored,
+        # 总目标：同一统计口径内只增不减
+        "total": max(total_old, int(n_count or 0)),
+        "remaining": int(n_count or 0),
+        "target": max(target_old, target_new),
+        "scope_remaining": int(scope_remaining),
+        "done": int(scope_remaining) == 0,
+        "type_dist": type_dist or {},
+        "type_base": dict(saved.get("type_base") or {}),
+    }
+    base = info["type_base"]
+    for k, v in (type_dist or {}).items():
+        base[k] = max(int(base.get(k, 0) or 0), int(v))
+    # 含不计分口径同份落盘：面板勾/取消勾选框时直接切这套数，不用重跑检查
+    if alt is None:
+        alt = {"total": info["total"], "target": info["target"],
+               "scope_remaining": info["scope_remaining"], "type_dist": info["type_dist"]}
+    all_total = int(alt.get("total", 0) or 0)
+    all_target = int(alt.get("target", 0) or 0)
+    all_dist = alt.get("type_dist") or {}
+    info["total_all"] = max(int(saved.get("total_all", 0) or 0), all_total)
+    info["remaining_all"] = all_total
+    info["target_all"] = max(int(saved.get("target_all", 0) or 0), all_target)
+    info["scope_remaining_all"] = int(alt.get("scope_remaining", 0) or 0)
+    info["type_dist_all"] = all_dist
+    base_all = dict(saved.get("type_base_all") or {})
+    for k, v in all_dist.items():
+        base_all[k] = max(int(base_all.get(k, 0) or 0), int(v))
+    info["type_base_all"] = base_all
+    save_progress_merge({course_name: info})
 
 
 def print_progress_summary(prog):
@@ -268,19 +342,39 @@ def go_to_my_courses(page):
 
 
 def parse_todo_items(page):
-    """解析“未完成”待办列表：返回 (全部条目, 目标条目[视频+计分+未完成])"""
+    """解析“未完成”待办列表：返回 (全部条目, 目标条目[视频/课件 + 计分 + 未完成])
+
+    条目文本结构（每行一个字段，随条目类型变化）：
+        视频: ["视频", "计分", "方差与双总体差异估计", "未开始", "01-31 23:59 截止 (70天后)"]
+        课件: ["课件", "计分", "项目1认识应用统计学", "0/47页", "01-31 23:59 截止 (70天后)"]
+        图文: ["图文", "SPSS软件25版本", "未读", "01-31 23:59 截止 (70天后)"]
+        课堂: ["课堂", "项目6 假设检验（4）", "未签到", "11-20 10:06 开课"]
+
+    名称不能按“含项目/课字”去抓（大部分视频名不含这两个字），也不能取第 2 行
+    （那是“计分”标记）——否则所有条目都叫“计分”，点击时 filter 会命中列表第一条，
+    导致反复刷同一条。这里按“去掉类型行/计分/状态/时间进度”后取第一条内容行。
+    """
     try:
         items = page.evaluate(
             """() => {
+                const SKIP = /^(计分|未开始|未读|进行中|已完成|未完成|未签到|已签到|未观看|已观看)$/;
+                const isMeta = (l) => /^\\d{1,2}[-月]\\d{1,2}/.test(l) || /截止|开课|天后/.test(l)
+                                      || /\\d+\\s*\\/\\s*\\d+\\s*页/.test(l);
                 const out = [];
-                document.querySelectorAll('li.unfinished-study__item').forEach(li => {
+                document.querySelectorAll('li.unfinished-study__item').forEach((li, idx) => {
                     const lines = (li.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
                     if (!lines.length) return;
                     const type = lines[0];
                     const scored = lines.some(l => l.includes('计分'));
-                    const status = lines.find(l => /未开始|进行中|已完成|未完成/.test(l)) || '未开始';
-                    const name = lines.find(l => /项目|课/.test(l) && l.length > 2) || (lines[1] || lines.join(' '));
-                    out.push({type: type, scored: scored, status: status, name: name});
+                    const status = lines.find(l => /未开始|未读|进行中|已完成|未完成|未签到|已签到/.test(l)) || '未开始';
+                    const body = lines.slice(1).filter(l => !SKIP.test(l) && !isMeta(l));
+                    const name = body[0]
+                                 || lines.slice(1).sort((x, y) => y.length - x.length)[0]
+                                 || lines[0];
+                    const pm = (lines.join(' ').match(/(\\d+)\\s*\\/\\s*(\\d+)\\s*页/) || []);
+                    out.push({idx: idx, type: type, scored: scored, status: status, name: name,
+                              page_done: pm[1] ? Number(pm[1]) : null,
+                              page_total: pm[2] ? Number(pm[2]) : null});
                 });
                 return out;
             }"""
@@ -289,8 +383,10 @@ def parse_todo_items(page):
         log(f"parse_todo_items 失败: {e}")
         return [], []
     items = items or []
+    # 目标候选：视频/课件/图文，且状态未完成（图文是"未读"）。
+    # 是否计分、是否在所选类型范围内，由 study_course 的 in_scope 决定。
     targets = [it for it in items
-               if it["type"] == "视频" and it["scored"] and "未" in it["status"]]
+               if it["type"] in ("视频", "课件", "图文") and "未" in it["status"]]
     return items, targets
 
 
@@ -360,53 +456,64 @@ def lesson_progress(page):
 
 
 def ppt_mode(page, dwell, name):
-    """课件（图片 PPT）翻页模式：按大纲页码逐页停留"""
+    """课件（图片 PPT）翻页模式：点大纲页码逐页停留。
+
+    实测（2026-11-23，应用统计学 项目1，47 页）：服务端按页记账，点第 N 页后
+    「学习进度」立即变成 N/47，每页停留 1~2 秒就已计入，3 秒足够且有余量。
+    因此默认 dwell=3，已读页从进度里跳过，只翻剩余页。
+    """
     pages = page.locator(".page")
     total = pages.count()
-    log(f"[{name}] PPT 课件，共 {total} 页，每页停留 {dwell} 秒")
     if total == 0:
-        log("未找到页码元素(.page)，无法翻页")
+        log(f"[{name}] 未找到大纲页码(.page)，这页不是课件播放页，放弃")
         return False
     try:
         cont = page.get_by_role("button", name="继续观看")
         if cont.count() and cont.first.is_visible():
             cont.first.click(timeout=3000)
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(1500)
     except Exception:
         pass
-    for i in range(total):
+
+    a, b = lesson_progress(page)
+    start = a if (a and a < total) else 0
+    log(f"[{name}] PPT 课件：大纲 {total} 页，当前进度 {a}/{b}，"
+        f"从第 {start + 1} 页开始，每页停留 {dwell} 秒")
+
+    for i in range(start, total):
+        check_stop(page, name)
         try:
             pg = pages.nth(i)
             if not pg.is_visible():
                 pg.scroll_into_view_if_needed(timeout=3000)
             pg.click(timeout=5000)
         except Exception as e:
-            log(f"点击第 {i + 1} 页失败: {e}")
+            log(f"[{name}] 点击第 {i + 1} 页失败: {str(e)[:80]}")
             continue
-        page.wait_for_timeout(1500)
-        txt = page_text(page, 800).replace("\n", " ").strip()
-        log(f"[{name}] 第 {i + 1}/{total} 页（停留 {dwell} 秒）文字: {txt[:120]}")
+        page.wait_for_timeout(700)          # 等页面切换 + 上报
         if check_quiz(page):
             handle_quiz(page)
         waited = 0
         while waited < dwell:
+            check_stop(page, name)
             if wait_if_paused(page, name):
                 waited = 0
                 continue
-            page.wait_for_timeout(2000)
-            waited += 2
-            if check_quiz(page):
-                handle_quiz(page)
-            a, b = lesson_progress(page)
-            if a is not None and b and a >= b:
-                log(f"[{name}] 进度已满 {a}/{b}，提前结束翻页")
-                return True
+            page.wait_for_timeout(1000)
+            waited += 1
+        pa, pb = lesson_progress(page)
+        if pb and pa is not None and pa >= pb:
+            log(f"[{name}] 进度已满 {pa}/{pb}，提前结束翻页")
+            return True
+        if i % 5 == 4 or i == total - 1:     # 每 5 页打一行，别把日志刷爆
+            log(f"[{name}] 已翻 {i + 1}/{total} 页，进度 {pa}/{pb}")
+
     a, b = lesson_progress(page)
-    if a is not None and b:
-        log(f"[{name}] 翻页完成，学习进度：{a}/{b}")
+    if b and a is not None:
+        log(f"[{name}] 翻页完成，学习进度 {a}/{b}")
         return a >= b
-    log(f"[{name}] 翻页完成，未能确认进度，视为完成。")
-    return True
+    log(f"[{name}] 翻页完成但读不到学习进度，按未完成处理（下次重试）")
+    return False
 
 
 def force_mute(page):
@@ -425,6 +532,32 @@ def force_mute(page):
 
 
 PAUSE_FILE = os.path.join(BASE_DIR, "pause.flag")
+STOP_FILE = os.path.join(BASE_DIR, "stop.flag")
+
+
+class StopRequested(Exception):
+    """GUI 点「结束」后写 stop.flag 触发：向上抛出，让 worker 收尾（落盘 + 关浏览器）"""
+
+
+def stop_requested():
+    return os.path.exists(STOP_FILE)
+
+
+def check_stop(page=None, name=""):
+    """检测结束指令：命中则尽力暂停播放并抛 StopRequested，交由调用方优雅收尾"""
+    if not stop_requested():
+        return
+    log(f"[{name}] ⏹ 收到结束指令，停止当前条目并保存进度")
+    if page is not None:
+        try:
+            page.evaluate(
+                """() => {
+                    document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch(e){} });
+                }"""
+            )
+        except Exception:
+            pass
+    raise StopRequested(name)
 
 
 def wait_if_paused(page, name=""):
@@ -486,6 +619,7 @@ def video_mode(page, name, quick=False):
         # 快速模式：等 video 出现且能播放，确认后立即切换下一条
         deadline = time.time() + 30
         while time.time() < deadline:
+            check_stop(page, name)
             if wait_if_paused(page, name):
                 deadline = time.time() + 30
                 continue
@@ -516,7 +650,8 @@ def video_mode(page, name, quick=False):
     last_t = -1
     while True:
         page.wait_for_timeout(10000)
-        # 每轮轮询先检查 GUI 暂停指令
+        # 每轮轮询先检查 GUI 的「结束」与「暂停」指令
+        check_stop(page, name)
         if wait_if_paused(page, name):
             start_time = time.time()
             continue
@@ -566,10 +701,42 @@ def video_mode(page, name, quick=False):
             last_t = st["t"]
 
 
+def read_mode(page, name, scroll=False):
+    """图文（未读资料）阅读模式。
+    实测：图文打开停留 1.5 秒即被服务端记为已读，退出列表后该条直接从「未完成」消失，
+    不需要滚动。所以默认只停 2 秒就返回；只有返回后发现仍是「未读」才用 scroll=True 兜底滚到底。"""
+    if not scroll:
+        log(f"[{name}] 检测到图文，停留 2 秒后返回（打开即计已读）")
+        page.wait_for_timeout(2000)
+        return True
+    log(f"[{name}] 图文仍是未读，改用滚动模式再读一次")
+    start = time.time()
+    step = 0
+    while time.time() - start < 40:
+        check_stop(page, name)
+        try:
+            page.evaluate("() => window.scrollBy(0, Math.max(320, Math.round(window.innerHeight * 0.85)))")
+        except Exception:
+            log(f"[{name}] 页面已关闭或跳转，视为读完")
+            return True
+        step += 1
+        page.wait_for_timeout(1200)
+        try:
+            bottom = page.evaluate(
+                "() => (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 8)")
+        except Exception:
+            bottom = True
+        if bottom and step >= 3:
+            break
+    log(f"[{name}] 图文已滚到底（{step} 屏），本次读完")
+    return True
+
+
 def study_one(page, context, item, dwell, unfinished_url, quick=False):
     """刷单个待办条目（视频/课件），完成后返回未完成列表页"""
     name = item["name"]
     log(f"===== 开始学习: {name} | 类型={item['type']} | 状态={item['status']} =====")
+    check_stop(page, name)
     before_tabs = len(context.pages)
     try:
         loc = page.locator("li.unfinished-study__item").filter(has_text=name).first
@@ -587,23 +754,14 @@ def study_one(page, context, item, dwell, unfinished_url, quick=False):
             pass
         page.wait_for_timeout(4000)
 
-    # 学习页判断：有 video 则视频模式，否则按课件翻页。
-    # 视频是懒加载的（进入页面几秒后才挂 <video>），轮询最多 12 秒，避免误判成课件
-    has_video = False
-    for _ in range(8):
-        try:
-            if page.locator("video").count() > 0:
-                has_video = True
-                break
-        except Exception:
-            pass
-        page.wait_for_timeout(1500)
-
-    if has_video:
-        ok = video_mode(page, name, quick=quick)
-    else:
+    # 学习页判断：先按条目类型定模式（课件条目里也可能挂着"继续观看"按钮），
+    # 类型不可靠时才嗅探 video。视频是懒加载的（新前端 ai-workspace 要 8~10 秒才挂 <video>），
+    # 轮询最多 12 秒，避免误判成课件
+    itype = (item.get("type") or "").strip()
+    if itype == "图文":
+        ok = read_mode(page, name)
+    elif itype == "课件":
         ok = ppt_mode(page, dwell, name)
-        # 课件模式失败（如 .page 元素不存在）：回头再确认一次是否有 video（懒加载更慢的情况）
         if not ok:
             try:
                 if page.locator("video").count() > 0:
@@ -611,6 +769,29 @@ def study_one(page, context, item, dwell, unfinished_url, quick=False):
                     ok = video_mode(page, name, quick=quick)
             except Exception:
                 pass
+    else:
+        has_video = False
+        for _ in range(8):
+            try:
+                if page.locator("video").count() > 0:
+                    has_video = True
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+
+        if has_video:
+            ok = video_mode(page, name, quick=quick)
+        else:
+            ok = ppt_mode(page, dwell, name)
+            # 课件模式失败（如 .page 元素不存在）：回头再确认一次是否有 video（懒加载更慢的情况）
+            if not ok:
+                try:
+                    if page.locator("video").count() > 0:
+                        log(f"[{name}] 课件模式失败但检测到视频，改走视频播放模式")
+                        ok = video_mode(page, name, quick=quick)
+                except Exception:
+                    pass
 
     # 返回未完成列表页（SPA 同页跳转，直接 goto 带 tab=unfinished 的 URL 最稳）
     try:
@@ -618,6 +799,36 @@ def study_one(page, context, item, dwell, unfinished_url, quick=False):
     except Exception as e:
         log(f"返回列表页失败: {e}")
     page.wait_for_timeout(3000)
+
+    # 图文兜底：返回后该条若仍是「未读」，说明"打开即已读"没生效，再点开滚到底一次
+    if itype == "图文":
+        try:
+            items_now, _ = parse_todo_items(page)
+            still_unread = any(it["name"] == name and it["type"] == "图文" and "未" in it["status"]
+                               for it in items_now)
+        except Exception:
+            still_unread = False
+        if still_unread:
+            check_stop(page, name)
+            before_tabs = len(context.pages)
+            try:
+                page.locator("li.unfinished-study__item").filter(has_text=name).first.click(timeout=8000)
+                page.wait_for_timeout(4000)
+                if len(context.pages) > before_tabs:
+                    page = context.pages[-1]
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(2000)
+                ok = read_mode(page, name, scroll=True)
+            except Exception as e:
+                log(f"[{name}] 图文兜底重读失败: {e}")
+            try:
+                page.goto(unfinished_url, timeout=60000, wait_until="domcontentloaded")
+            except Exception:
+                pass
+            page.wait_for_timeout(3000)
     return ok
 
 
@@ -650,8 +861,13 @@ def open_course(page, entry):
     raise RuntimeError(f"多次重试仍无法进入课程 {course_name}")
 
 
-def study_course(page, context, entry, dwell, max_lessons, quick=False):
-    """刷单门课程：进课程 -> 未完成 -> 逐个刷目标。返回 (本次刷完数, 该课剩余目标数)"""
+def study_course(page, context, entry, dwell, max_lessons, quick=False, only="all", scored="only"):
+    """刷单门课程：进课程 -> 未完成 -> 逐个刷目标。返回 (本次刷完数, 该课剩余目标数, 目标总数, 类型分布, 统计条目数)
+    only   = all（视频+课件）/ video（只刷视频）/ ppt（只刷课件）/ tuwen（只刷图文）
+    scored = only（只算计分条目）/ all（含不计分：视频、课件、未读图文一起刷）
+    only=tuwen 时图文本身大多不计分，scored 自动按 all 处理，免得面板显示 0 目标"""
+    if only == "tuwen":
+        scored = "all"
     course_name = open_course(page, entry)
 
     log("点击“未完成”……")
@@ -662,22 +878,70 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False):
 
     # 解析待办（异步加载，0 条时重试；页面显示“暂无未完成”则直接跳过）
     all_items, targets, state = refresh_todo_list(page)
-    log(f"[{course_name}] 待办共 {len(all_items)} 条，目标（视频+计分+未完成）：{len(targets)} 条")
-    # 未完成「计分」条目类型分布：只统计带"计分"标记的条目，不计分的不进分布
-    type_cnt = {}
-    for it in all_items:
-        if not it.get("scored"):
-            continue
-        t = it.get("type", "其他") or "其他"
-        type_cnt[t] = type_cnt.get(t, 0) + 1
+
+    def in_scope(t, mode=None):
+        """mode：统计/刷课口径，默认用本次运行的 scored；另一口径用来算「含不计分」那套数"""
+        mode = scored if mode is None else mode
+        ttype = t.get("type")
+        if ttype == "图文":
+            # 只刷图文：只要未读就刷（图文通常标不计分，这里不受 scored 开关影响）
+            if only == "tuwen":
+                return True
+            # 图文：只有勾了「含不计分」才读，且只读不计分的那批（计分图文沿用原行为不动）
+            return only == "all" and mode == "all" and not t.get("scored")
+        if ttype in ("视频", "课件"):
+            if only == "tuwen":
+                return False
+            if not (t.get("scored") or mode == "all"):
+                return False
+            if only == "video":
+                return ttype == "视频"
+            if only == "ppt":
+                return ttype == "课件"
+            return True
+        return False
+
+    raw_targets = list(targets)
+    targets = [t for t in raw_targets if in_scope(t)]
+    targets_only = [t for t in raw_targets if in_scope(t, "only")]
+    targets_all = [t for t in raw_targets if in_scope(t, "all")]
+
+    def count_types(items, mode):
+        d = {}
+        for it in items:
+            if mode == "only" and not it.get("scored"):
+                continue
+            k = it.get("type", "其他") or "其他"
+            d[k] = d.get(k, 0) + 1
+        return d
+
+    scope_txt = {"all": "全部（视频+课件）" if scored == "only" else "全部（视频+课件+图文）",
+                 "video": "只刷视频", "ppt": "只刷课件", "tuwen": "只刷图文"}.get(only, "全部")
+    if scored == "all" and only != "tuwen":
+        scope_txt += "，含不计分"
+    # 统计口径：scored=only 只算计分条目；all 则连不计分一起算（面板"总目标"/"类型分布"用）
+    type_cnt = count_types(all_items, scored)
+    type_cnt_only = count_types(all_items, "only")
+    type_cnt_all = count_types(all_items, "all")
+    n_count = sum(type_cnt.values())
+    n_count_all = sum(type_cnt_all.values())
+
+    def alt_snapshot(all_target_n):
+        """「含不计分」口径快照：切勾选框时面板直接切这套数，无需重跑检查"""
+        return {"total": n_count_all, "target": all_target_n,
+                "scope_remaining": all_target_n, "type_dist": type_cnt_all}
+
+    cnt_txt = "全部计分" if scored == "only" else "含不计分"
+    log(f"[{course_name}] 待办共 {len(all_items)} 条，{cnt_txt} {n_count} 条，范围「{scope_txt}」内可刷目标：{len(targets)} 条")
     if type_cnt:
         dist = " · ".join(f"{k}×{v}" for k, v in type_cnt.items())
-        log(f"[{course_name}] 未完成类型分布（计分）：{dist}")
+        log(f"[{course_name}] 未完成类型分布（{cnt_txt}）：{dist}")
     for i, t in enumerate(targets[:10]):
         log(f"  [{i}] {t['name']} ({t['status']})")
     if len(targets) > 10:
         log(f"  ... 共 {len(targets)} 条")
 
+    n_all = len(targets)  # 未截断的真实目标数（--max-lessons 只限制本次刷几条，不改剩余数口径）
     if max_lessons > 0:
         targets = targets[: max_lessons]
         log(f"本次该课程仅刷前 {len(targets)} 条（--max-lessons）")
@@ -685,12 +949,16 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False):
     if not targets:
         if state == "empty":
             log(f"[{course_name}] 暂无未完成待办，视为已刷完。")
-            return 0, 0, 0, type_cnt
+            save_course_progress(course_name, n_count, 0, type_cnt, target=0, scope=only, scored=scored,
+                                 alt=alt_snapshot(0))
+            return 0, 0, 0, type_cnt, n_count, alt_snapshot(0)
         if state == "fail":
             log(f"[{course_name}] 多次重试（5 次）后待办仍为空，按无任务处理（之后刷课跳过，下次检查重新评估）。")
-            return 0, 0, 0, type_cnt
-        log(f"[{course_name}] 待办已加载但没有目标视频，视为已刷完（无视频任务，刷课跳过，下次检查重新评估）。")
-        return 0, 0, 0, type_cnt  # remaining 归零：与 target=0 保持自洽（GUI 显示"无任务"，不显示残留剩余数）
+            return 0, 0, 0, type_cnt, n_count, None
+        log(f"[{course_name}] 范围「{scope_txt}」内没有可刷目标（其他类型可能仍有待办），本课本次跳过。")
+        _alt = alt_snapshot(len(targets_all))
+        save_course_progress(course_name, n_count, 0, type_cnt, target=0, scope=only, scored=scored, alt=_alt)
+        return 0, 0, 0, type_cnt, n_count, _alt  # target=0：GUI 显示"无任务"，不显示残留剩余数
 
     done = 0
     total = len(targets)
@@ -705,9 +973,14 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False):
             done += 1
             log(f"[快速模式] ({i + 1}/{total}) 跳过点击，直接切换: {t['name']}")
         log(f"[{course_name}] 快速模式遍历完成：共检测 {done} 条目标（未点击、未播放）")
-        return done, total, total, type_cnt  # remaining 保持原目标数（未实际刷，进度不算减少）
+        # remaining 保持原目标数（未实际刷，进度不算减少）
+        return done, total, total, type_cnt, n_count, alt_snapshot(len(targets_all))
 
+    # 开刷即落盘一次：让面板立刻看到本课的剩余数与类型分布（不必等整门刷完）
+    save_course_progress(course_name, n_count, n_all, type_cnt, target=n_all, scope=only, scored=scored,
+                         alt=alt_snapshot(len(targets_all)))
     for i, t in enumerate(targets):
+        check_stop(page, course_name)
         if t["name"] in visited:
             log(f"跳过已处理过的条目: {t['name']}")
             continue
@@ -716,20 +989,44 @@ def study_course(page, context, entry, dwell, max_lessons, quick=False):
             ok = study_one(page, context, t, dwell, unfinished_url)
             if ok:
                 done += 1
+        except StopRequested:
+            raise                      # 结束指令：交给 worker 收尾（落盘 + 关浏览器）
         except Exception as e:
             log(f"条目 {t['name']} 出现异常: {e}")
         # 重新加载未完成列表，更新状态（已完成的条目会消失）
         try:
             page.goto(unfinished_url, timeout=60000, wait_until="domcontentloaded")
-            _, targets, _ = refresh_todo_list(page)
-            targets = [t for t in targets if t["name"] not in visited]
+            items_now, targets_now, state_now = refresh_todo_list(page)
+            targets = [t for t in targets_now if in_scope(t) and t["name"] not in visited]
+            targets_all = [t for t in targets_now if in_scope(t, "all") and t["name"] not in visited]
+            # 每刷完一个条目就把进度写盘，面板 2 秒内即可看到变化
+            if items_now or state_now != "fail":
+                type_now = count_types(items_now, scored)
+                n_count = sum(type_now.values())
+                type_all_now = count_types(items_now, "all")
+                n_count_all = sum(type_all_now.values())
+            else:
+                type_now = type_cnt          # 列表读取失败：沿用开刷时的分布，避免误清空
+                n_count = sum(type_cnt.values())
+                type_all_now = type_cnt_all
+                n_count_all = sum(type_cnt_all.values())
+            save_course_progress(course_name, n_count, len(targets), type_now, target=n_all,
+                                 scope=only, scored=scored,
+                                 alt={"total": n_count_all, "target": len(targets_all),
+                                      "scope_remaining": len(targets_all),
+                                      "type_dist": type_all_now})
+            log(f"[{course_name}] 已刷 {done} 条，剩 {len(targets)} 条（进度已落盘）")
             if not targets:
-                log(f"[{course_name}] 列表已无目标条目，全部完成。")
+                log(f"[{course_name}] 范围「{scope_txt}」内已无目标条目，本次完成。")
                 break
+        except StopRequested:
+            raise
         except Exception:
             pass
 
-    return done, len(targets), total, type_cnt
+    return done, len(targets), n_all, type_cnt, n_count, {
+        "total": n_count_all, "target": len(targets_all),
+        "scope_remaining": len(targets_all), "type_dist": type_cnt_all}
 
 
 def win_toast(title, message):
@@ -756,9 +1053,10 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification($xml)
         pass
 
 
-def notify_done(prog, total_done, course_count):
-    """刷课结束弹窗（PySide6 深色风格，与控制台一致），显示在屏幕顶部居中，并发送 Windows 通知"""
-    log("========== 刷课结束 ==========")
+def notify_done(prog, total_done, course_count, quick=False):
+    """刷课结束弹窗（PySide6 深色风格，与控制台一致），显示在屏幕顶部居中，并发送 Windows 通知。
+    quick=True（检查模式）时文案改成「检查完成」，不谎称刷完了东西。"""
+    log("========== 检查结束 ==========" if quick else "========== 刷课结束 ==========")
     try:
         from PySide6.QtCore import Qt, QTimer
         from PySide6.QtGui import QColor, QFont, QGuiApplication
@@ -793,7 +1091,7 @@ QPushButton:pressed { background-color: #4a5bc0; }
         app.setStyleSheet(DONE_QSS)
 
         dlg = QDialog()
-        dlg.setWindowTitle("雨课堂刷课完成")
+        dlg.setWindowTitle("雨课堂检查完成" if quick else "雨课堂刷课完成")
         dlg.setFixedSize(520, 420)
         # 弹窗显示在屏幕顶部居中（避免 Qt 默认摆到屏幕底部）
         try:
@@ -806,11 +1104,19 @@ QPushButton:pressed { background-color: #4a5bc0; }
         root.setContentsMargins(20, 18, 20, 16)
         root.setSpacing(10)
 
-        title = QLabel("✓ 雨课堂刷课完成")
+        courses = prog.get("courses", {})
+        title = QLabel("✓ 雨课堂检查完成" if quick else "✓ 雨课堂刷课完成")
         title.setFont(QFont("Microsoft YaHei UI", 16, QFont.Weight.Bold))
         root.addWidget(title)
 
-        sub = QLabel(f"本次处理 {course_count} 门课程，共刷完 {total_done} 个视频条目。浏览器已关闭。")
+        if quick:
+            n_target = sum(int(v.get("target") or 0) for v in courses.values())
+            n_remain = sum(int(v.get("remaining") or 0) for v in courses.values())
+            sub_text = (f"本次检查 {course_count} 门课程，面板已刷新：范围内可刷 {n_target} 条、"
+                        f"未完成共 {n_remain} 条。浏览器已关闭。")
+        else:
+            sub_text = f"本次处理 {course_count} 门课程，共刷完 {total_done} 个视频条目。浏览器已关闭。"
+        sub = QLabel(sub_text)
         sub.setStyleSheet("color: #9aa0b4; font-size: 12px;")
         sub.setWordWrap(True)
         root.addWidget(sub)
@@ -824,20 +1130,22 @@ QPushButton:pressed { background-color: #4a5bc0; }
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
 
-        courses = prog.get("courses", {})
         table.setRowCount(len(courses))
         for row, (name, info) in enumerate(courses.items()):
             item_name = QTableWidgetItem(name)
             item_name.setForeground(QColor("#e6e6e6"))
             table.setItem(row, 0, item_name)
 
-            status, st_color = "刷课中", "#d29922"
+            status, st_color = ("可刷" if quick else "刷课中"), "#d29922"
             if info.get("target", 0) == 0:
                 status, st_color = "无任务", "#8a91a8"
             elif info.get("done"):
                 status, st_color = "已刷完 ✓", "#2ea043"
             else:
-                status = f"剩余 {info.get('remaining', 0)} 条"
+                if quick:
+                    status = f"可刷 {info.get('target', 0)} 条"
+                else:
+                    status = f"剩余 {info.get('remaining', 0)} 条"
             item_st = QTableWidgetItem(status)
             item_st.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item_st.setForeground(QColor(st_color))
@@ -853,7 +1161,7 @@ QPushButton:pressed { background-color: #4a5bc0; }
 
         dlg.show()
         # 同步发一条 Windows 系统通知（右下角 toast）
-        win_toast("雨课堂刷课完成", f"共处理 {course_count} 门课程，刷完 {total_done} 个视频条目。")
+        win_toast("雨课堂检查完成" if quick else "雨课堂刷课完成", sub_text)
         # 60 秒无操作自动关闭：防止弹窗没人点「确认」时进程一直挂着，
         # GUI 靠 proc.poll() 判断结束会一直显示"刷课中"
         QTimer.singleShot(60000, dlg.accept)
@@ -863,12 +1171,16 @@ QPushButton:pressed { background-color: #4a5bc0; }
         log(f"完成弹窗显示失败（已降级为日志提示）: {str(e)[:100]}")
 
 
-def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
+def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q, only="all", scored="only"):
     """并行 worker（独立进程）：从共享任务池动态领取课程，刷完领下一个；
-    没有可刷课程时自动关闭本窗口退出。结果 (updates, total_done) 放入队列 q。"""
+    没有可刷课程时自动关闭本窗口退出。结果 (updates, total_done) 放入队列 q。
+    收到结束指令（stop.flag）时抛 StopRequested，在 finally 里兜底落盘并关闭浏览器。"""
+    if only == "tuwen":
+        scored = "all"
     worker_tag = os.path.basename(profile_dir)
     updates = {}
     total_done = 0
+    context = None
     try:
         with sync_playwright() as p:
             log(f"【{worker_tag}】正在启动 Edge（独立窗口，静音）……")
@@ -884,8 +1196,6 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
             page.wait_for_timeout(3000)
             if not wait_login(page):
                 log(f"【{worker_tag}】登录检查未通过（请确认登录态），关闭本窗口。")
-                context.close()
-                q.put((updates, total_done))
                 return
             log("点击“我听的课”……")
             click_tab(page, "我听的课")
@@ -893,6 +1203,7 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
 
             # 动态领取循环：刷完一门 → 领下一门 → 没有可刷的 → 关窗口退出
             while True:
+                check_stop(page, worker_tag)
                 task = claim_next_task(worker_tag)
                 if task is None:
                     log(f"【{worker_tag}】没有可刷的课程了，关闭本窗口退出。")
@@ -901,8 +1212,11 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
                 log(f"########## 【{worker_tag}】领取课程：{course_name} ##########")
                 entry = {"txt": task["txt"]}
                 try:
-                    done, remaining, n_target, type_dist = study_course(page, context, entry, dwell, max_lessons,
-                                                                         quick=quick)
+                    done, remaining, n_target, type_dist, n_scored, alt = study_course(
+                        page, context, entry, dwell, max_lessons, quick=quick, only=only,
+                        scored=scored)
+                except StopRequested:
+                    raise                      # 交给 finally 收尾
                 except Exception as e:
                     log(f"[{course_name}] 本门课程出现异常，跳过: {str(e)[:150]}")
                     go_to_my_courses(page)
@@ -922,12 +1236,26 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
                         saved = load_progress().get("courses", {}).get(course_name, {}) or {}
                     except Exception:
                         saved = {}
-                    info = {"total": saved.get("total", 0) or 0, "remaining": 0, "done": False,
-                            "type_base": saved.get("type_base") or {}}
-                # 总目标只增不减：总数固定为历史最大值（刷掉的部分通过 remaining 体现，不会让总数变小）
-                info["total"] = max(info.get("total", 0), n_target)
-                info["target"] = n_target  # 该课的视频目标条数（0 = 无视频任务）
-                info["remaining"] = remaining
+                    same_ctx = ((saved.get("scope") or "all") == only
+                                and (saved.get("scored") or "only") == scored)
+                    same_cnt = (saved.get("scored") or "only") == scored
+                    info = {"scope": only, "scored": scored,
+                            "total": (saved.get("total", 0) or 0) if same_cnt else 0,
+                            "remaining": 0, "done": False,
+                            "target": (saved.get("target", 0) or 0) if same_ctx else 0,
+                            "scope_remaining": 0,
+                            "type_base": saved.get("type_base") or {},
+                            "total_all": saved.get("total_all", 0) or 0,
+                            "target_all": saved.get("target_all", 0) or 0,
+                            "type_base_all": saved.get("type_base_all") or {}}
+                info["scope"] = only
+                info["scored"] = scored
+                # 总目标/剩余：当前统计口径下的条目数（计分 / 含不计分），同一口径内只增不减
+                info["total"] = max(info.get("total", 0), n_scored)
+                info["remaining"] = n_scored
+                # 完成度用当前范围的：target（范围内目标总数，只增不减）/ scope_remaining
+                info["target"] = max(int(info.get("target", 0) or 0), n_target)
+                info["scope_remaining"] = remaining
                 info["done"] = (remaining == 0)
                 info["type_dist"] = type_dist
                 # 分类型基线（各类型的"总数"）：只增不减，首次见到该类型时以当时剩余数为基准，
@@ -936,10 +1264,21 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
                 for k, v in (type_dist or {}).items():
                     base[k] = max(int(base.get(k, 0) or 0), int(v))
                 info["type_base"] = base
+                # 含不计分口径同份写入：勾选框切换时面板直接用这套数，不重跑检查
+                if alt:
+                    info["total_all"] = max(int(info.get("total_all", 0) or 0), int(alt.get("total", 0)))
+                    info["remaining_all"] = int(alt.get("total", 0) or 0)
+                    info["target_all"] = max(int(info.get("target_all", 0) or 0), int(alt.get("target", 0)))
+                    info["scope_remaining_all"] = int(alt.get("scope_remaining", 0) or 0)
+                    info["type_dist_all"] = alt.get("type_dist") or {}
+                    base_all = info.get("type_base_all") or {}
+                    for k, v in (alt.get("type_dist") or {}).items():
+                        base_all[k] = max(int(base_all.get(k, 0) or 0), int(v))
+                    info["type_base_all"] = base_all
                 updates[course_name] = info
                 save_progress_merge(updates)
                 if n_target == 0:
-                    status_txt = "无任务（无视频目标）"
+                    status_txt = "无任务（该范围无目标）"
                 elif info["done"]:
                     status_txt = "已刷完 ✓"
                 else:
@@ -950,17 +1289,38 @@ def run_parallel_worker(profile_dir, dwell, max_lessons, quick, headless, q):
                 go_to_my_courses(page)
 
             log(f"【{worker_tag}】本窗口刷课结束，正在关闭浏览器……")
-            context.close()
+    except StopRequested:
+        log(f"【{worker_tag}】收到结束指令，停止刷课并保存进度……")
     except Exception as e:
         log(f"【{worker_tag}】异常退出: {str(e)[:200]}")
-    q.put((updates, total_done))
+    finally:
+        # 兜底：无论正常结束、被结束、还是出错，都先把本窗口的进度写盘，再关浏览器
+        try:
+            if updates:
+                save_progress_merge(updates)
+                log(f"【{worker_tag}】退出前兜底写盘 {len(updates)} 门课程进度")
+        except Exception as e:
+            log(f"【{worker_tag}】退出前写盘失败: {str(e)[:150]}")
+        try:
+            if context is not None:
+                context.close()
+                log(f"【{worker_tag}】浏览器已关闭")
+        except Exception:
+            pass
+        try:
+            q.put((updates, total_done))
+        except Exception:
+            pass
 
 
-def init_task_pool(entries, skip_no_task=False):
+def init_task_pool(entries, skip_no_task=False, only="all", scored="only"):
     """把课程列表写入共享任务池（tasks.json），供并行 worker 动态领取。
-    skip_no_task=True（刷课模式）：跳过已确认无任务（target=0）的课程；
-    未检查过的课程正常进池，刷课时会现场检查一次（5 次重试仍空则按无任务记录，之后跳过）。
-    直到下次检查状态重新评估。"""
+    skip_no_task=True（刷课模式）：跳过已确认无任务（target=0）的课程——只在该课的记录
+    与当前范围（only）+ 统计口径（scored）都一致时才算"无任务"，避免换了范围/勾了含不计分
+    把还有任务的课误跳过；未检查过的课程正常进池，刷课时会现场检查一次（5 次重试仍空则按
+    无任务记录，之后跳过）。直到下次检查状态重新评估。"""
+    if only == "tuwen":
+        scored = "all"
     no_task_names = set()
     if skip_no_task:
         try:
@@ -968,7 +1328,10 @@ def init_task_pool(entries, skip_no_task=False):
             courses = prog.get("courses") or {}
         except Exception:
             courses = {}
-        no_task_names = {n for n, i in courses.items() if i.get("target", 0) == 0}
+        no_task_names = {n for n, i in courses.items()
+                         if i.get("target", 0) == 0
+                         and (i.get("scope") or "all") == only
+                         and (i.get("scored") or "only") == scored}
         if no_task_names:
             log(f"跳过 {len(no_task_names)} 门已确认无任务的课程（下次检查状态会重新评估）：")
             for n in sorted(no_task_names):
@@ -1091,12 +1454,12 @@ def ensure_parallel_profiles(parallel):
 
 def cleanup_stale_locks():
     """启动时清理残留的 .lock 文件（GUI「结束」强杀 worker 的瞬间可能残留，
-    不清理会导致之后所有写盘都拿不到锁、降级为放弃写入）"""
-    for p in (PROGRESS_FILE + ".lock", TASKS_FILE + ".lock"):
+    不清理会导致之后所有写盘都拿不到锁、降级为放弃写入）；同时清掉上次遗留的结束标记"""
+    for p in (PROGRESS_FILE + ".lock", TASKS_FILE + ".lock", STOP_FILE):
         try:
             if os.path.exists(p):
                 os.remove(p)
-                log(f"已清理残留锁文件: {os.path.basename(p)}")
+                log(f"已清理残留文件: {os.path.basename(p)}")
         except Exception:
             pass
 
@@ -1104,13 +1467,17 @@ def cleanup_stale_locks():
 def main(argv=None):
     ap = argparse.ArgumentParser(description="雨课堂自动刷课（跨课程，视频+计分+未完成）")
     ap.add_argument("--course", default=None, help="课程名（模糊匹配），只刷该课程；不填则刷所有课程")
-    ap.add_argument("--dwell", type=int, default=10, help="课件每页停留秒数（默认 10，视频用不到）")
+    ap.add_argument("--dwell", type=int, default=3, help="课件每页停留秒数（默认 3，视频用不到）")
     ap.add_argument("--max-lessons", type=int, default=0, help="每门课程最多刷几个条目（0=全部）")
     ap.add_argument("--headless", action="store_true", help="无头模式，不显示浏览器窗口")
     ap.add_argument("--all-semesters", action="store_true", help="刷全部学期的课程（默认只刷最新学期）")
     ap.add_argument("--quick", action="store_true", help="检查模式：遍历目标列表，不点击不播放")
     ap.add_argument("--parallel", type=int, default=1, choices=[1, 2, 3],
                     help="同时刷课的课程数（最多 3，默认 1）")
+    ap.add_argument("--only", default="all", choices=["all", "video", "ppt", "tuwen"],
+                    help="刷课范围：all=视频+课件（默认），video=只刷视频，ppt=只刷课件，tuwen=只刷图文")
+    ap.add_argument("--scored", default="only", choices=["only", "all"],
+                    help="计分口径：only=只刷计分条目（默认），all=含不计分（视频/课件/未读图文一起刷）")
     ap.add_argument("--status", action="store_true", help="只查看进度记录，不刷课")
     if argv is None:
         argv = sys.argv[1:]
@@ -1189,7 +1556,13 @@ def main(argv=None):
         parallel = 1  # 检查模式固定单窗口，不受并行数影响
     if parallel > 1:
         ensure_parallel_profiles(parallel)
-    init_task_pool(entries, skip_no_task=not args.quick)
+    init_task_pool(entries, skip_no_task=not args.quick, only=args.only, scored=args.scored)
+    scope_txt = {"all": "视频+课件" if args.scored == "only" else "视频+课件+图文",
+                 "video": "只刷视频", "ppt": "只刷课件",
+                 "tuwen": "只刷图文"}.get(args.only, "视频+课件")
+    if args.scored == "all" and args.only != "tuwen":
+        scope_txt += "，含不计分"
+    log(f"刷课范围：{scope_txt}")
     log(f"{'并行' if parallel > 1 else '串行'}刷课：{parallel} 个窗口，动态领取课程（同一课程不会被重复领取）。")
 
     # 3) 启动 worker（并行 = 多进程动态领取；串行 = 单进程同样动态领取）
@@ -1200,23 +1573,55 @@ def main(argv=None):
         profile_dir = PROFILE_DIR if i == 0 else f"{PROFILE_DIR}_{i + 1}"
         jobs.append(mp_ctx.Process(
             target=run_parallel_worker,
-            args=(profile_dir, args.dwell, args.max_lessons, args.quick, args.headless, q),
+            args=(profile_dir, args.dwell, args.max_lessons, args.quick, args.headless, q,
+                  args.only, args.scored),
             daemon=True,  # 主进程退出时子进程自动终止，防止结束/停止后残留孤儿进程
         ))
     for j in jobs:
         j.start()
-    results = [q.get() for _ in jobs]
+    # 收结果：正常时阻塞等待；收到结束指令后给各窗口限时收尾，避免无限等
+    results = []
+    grace_deadline = None
+    while len(results) < len(jobs):
+        try:
+            results.append(q.get(True, 2))
+            continue
+        except queue.Empty:
+            pass
+        if not any(j.is_alive() for j in jobs):
+            log("所有窗口已退出但结果未全部上报，按已收到的结果汇总。")
+            break
+        if stop_requested():
+            if grace_deadline is None:
+                grace_deadline = time.time() + 20
+                log("已收到结束指令，等待各窗口保存进度并关闭浏览器（最多 20 秒）……")
+            elif time.time() > grace_deadline:
+                log("窗口未在限期内退出，跳过剩余等待直接汇总。")
+                break
     for j in jobs:
-        j.join()
+        j.join(timeout=15)
+    if any(j.is_alive() for j in jobs):
+        log("仍有窗口未退出，跳过剩余等待（主进程退出时它们会被一并终止）。")
 
     # 4) 汇总进度并弹窗
+    stopped = stop_requested()  # 用户点的「结束」：不再弹完成窗，让进程立刻退出
     total_done = 0
     final = load_progress()
     for updates, done in results:
         final["courses"].update(updates)
         total_done += done
     save_progress(final)
-    notify_done(final, total_done, len(entries))
+    try:
+        if os.path.exists(STOP_FILE):
+            os.remove(STOP_FILE)
+            log("已清理结束标记 stop.flag")
+    except Exception:
+        pass
+    if stopped:
+        log("========== 刷课结束 ==========")
+        log("已按「结束」指令退出：进度已保存，跳过完成弹窗。")
+    else:
+        notify_done(final, total_done, len(entries), quick=args.quick)
 
 
 if __name__ == "__main__":
